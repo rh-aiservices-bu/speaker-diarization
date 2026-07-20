@@ -1,0 +1,22 @@
+# Real secret (copied from the .example) — never commit
+manifests/03-hf-token-secret.yaml
+
+# Local audio samples / outputs
+*.wav
+*.mp3
+*.m4a
+*.flac
+# ...but keep the committed test fixtures (see ATTRIBUTION.md for licensing).
+# NOTE: .gitignore has no inline comments — negations must be on their own line.
+# sample.de.wav  = synthetic German (macOS say)
+# ami_sample.wav = English, real — AMI Corpus ES2002a (CC BY 4.0)
+# de_panel.mp3   = German, real — WMDE panel excerpt (CC BY 4.0)
+!sample.de.wav
+!ami_sample.wav
+!de_panel.mp3
+
+# Python
+__pycache__/
+.venv/
+venv/
+.claude

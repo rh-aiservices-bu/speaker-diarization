@@ -1,0 +1,9 @@
+# Namespace / OpenShift project for the diarization POC.
+# On OpenShift you can equivalently run: oc new-project diarization-poc
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: diarization-poc
+  labels:
+    opendatahub.io/dashboard: "true"
+    modelmesh-enabled: "false"

@@ -1,0 +1,166 @@
+# =============================================================================
+# Speaker-Attributed ASR (diarization-style) POC
+# Model:   ibm-granite/granite-speech-4.1-2b-plus
+# Platform: OpenShift AI 3.4 (KServe LLMInferenceService, serving.kserve.io/v1alpha1)
+# Serving:  vLLM (OpenAI-compatible chat/completions with multimodal audio)
+# =============================================================================
+#
+# ⚠️  CRITICAL — vLLM VERSION BLOCKER
+# -----------------------------------------------------------------------------
+# granite-speech-4.1-2b-plus REQUIRES vLLM >= 0.23.0 (per the IBM model card).
+# RHOAI 3.4 / RHAIIS ships an OLDER vLLM (~0.18.0 GA), which will NOT emit
+# speaker labels (and may silently ignore audio). We therefore OVERRIDE the
+# serving container image below with an upstream community vLLM >= 0.23.0 image.
+#
+# A community vllm image is NOT Red Hat supported — acceptable for a POC only.
+# Before deploying, confirm the image tag actually provides >= 0.23.0:
+#     podman run --rm docker.io/vllm/vllm-openai:v0.23.0 \
+#         python -c "import vllm; print(vllm.__version__)"
+# If/when a RHAIIS image reaches >= 0.23.0, swap `image:` for the supported tag.
+# -----------------------------------------------------------------------------
+#
+# NOTE: granite-speech is Apache-2.0 / ungated, so no HF_TOKEN is required for
+# download. If you mirror it from a gated/private source, uncomment the HF_TOKEN
+# env block and apply 03-hf-token-secret.example.yaml first.
+# =============================================================================
+apiVersion: serving.kserve.io/v1alpha1
+kind: LLMInferenceService
+metadata:
+  name: granite-speech
+  namespace: diarization-poc
+  labels:
+    app: granite-speech
+    poc: speaker-attributed-asr
+spec:
+  replicas: 1
+
+  # Model source. `name` is the model id clients pass as "model" in the API
+  # request body (we keep it short: "granite-speech").
+  model:
+    uri: hf://ibm-granite/granite-speech-4.1-2b-plus
+    name: granite-speech
+
+  # Auto-provision a managed Gateway + HTTPRoute so the service is reachable.
+  # The OpenAI-compatible API is served under the /openai prefix (see README).
+  router:
+    gateway: {}
+    route: {}
+
+  # PodSpec override for the vLLM serving container. The container MUST be
+  # named "main" for KServe to recognise it as the model server.
+  template:
+    # The GPU node is tainted (nvidia.com/gpu=NVIDIA-L40S-PRIVATE:NoSchedule),
+    # so the pod needs a matching toleration or it stays Pending
+    # ("untolerated taint {nvidia.com/gpu: ...}"). `Exists` on the key tolerates
+    # the taint regardless of its value.
+    tolerations:
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
+    # --- PyAV shim ---------------------------------------------------------
+    # The upstream vllm/vllm-openai image ships WITHOUT PyAV (`av`), which
+    # vLLM 0.23's audio decoder (vllm/multimodal/media/audio.py) requires.
+    # Without it, every audio request fails with "Invalid or unsupported audio
+    # file." This init container pip-installs `av` into a shared emptyDir that
+    # `main` picks up via PYTHONPATH — no image rebuild needed. (Robust
+    # alternative: bake `pip install av` into a custom image; see README.)
+    initContainers:
+      - name: install-pyav
+        image: docker.io/vllm/vllm-openai:v0.23.0
+        command:
+          - sh
+          - -c
+          - "pip install --no-cache-dir --target=/pylibs av && ls /pylibs/av >/dev/null && echo 'PyAV installed'"
+        env:
+          - name: HOME
+            value: "/tmp"
+        volumeMounts:
+          - name: pylibs
+            mountPath: /pylibs
+    containers:
+      - name: main
+        # >>> vLLM >= 0.23.0 image override (see blocker note above) <<<
+        image: docker.io/vllm/vllm-openai:v0.23.0
+        args:
+          # Context budget: audio tokens + generated transcript both consume it.
+          # 4096 is this model's HARD MAX (config.json max_position_embeddings=4096);
+          # going higher needs VLLM_ALLOW_LONG_MAX_MODEL_LEN=1, which risks NaN
+          # (RoPE) / CUDA OOB — don't. Keep audio chunks short enough that
+          # audio-tokens + transcript fit in 4096 (roughly ~2-4 min in practice).
+          - "--max-model-len"
+          - "4096"
+          # NOTE on --limit-mm-per-prompt: it must be passed via the
+          # VLLM_ADDITIONAL_ARGS env var below, NOT here. KServe's controller
+          # strips backslash-escapes from `args`, and its entrypoint runs
+          # `eval "vllm serve ... $@"` which then strips the JSON's double-quotes,
+          # so `{"audio":1}` arrives as invalid `{audio:1}`. Env values pass
+          # through untouched, so single-quoting inside the env survives the eval.
+          #
+          # If audio is SILENTLY IGNORED (known vLLM regression), add to
+          # VLLM_ADDITIONAL_ARGS: --chat-template-content-format openai
+        env:
+          # --- OpenShift arbitrary-UID safety -------------------------------
+          # OpenShift's restricted-v2 SCC runs the container as a random UID
+          # (e.g. 1000820000) with NO /etc/passwd entry. The upstream vllm image
+          # isn't hardened for this, so torch's getpass.getuser() ->
+          # pwd.getpwuid() crashes with "KeyError: uid not found". Setting USER/
+          # LOGNAME makes getpass.getuser() return early (no pwd lookup), and a
+          # writable HOME + cache dirs keep torch/HF/triton from writing to a
+          # non-writable home. (A Red Hat UBI vllm image avoids this natively but
+          # ships vLLM < 0.23.0, which this model can't use — see top of file.)
+          - name: USER
+            value: "vllm"
+          - name: LOGNAME
+            value: "vllm"
+          - name: HOME
+            value: "/tmp"
+          - name: XDG_CACHE_HOME
+            value: "/tmp/.cache"
+          - name: HF_HOME
+            value: "/tmp/huggingface"
+          - name: TORCHINDUCTOR_CACHE_DIR
+            value: "/tmp/torchinductor"
+          - name: TRITON_CACHE_DIR
+            value: "/tmp/triton"
+          - name: VLLM_CACHE_ROOT
+            value: "/tmp/vllm"
+          # ------------------------------------------------------------------
+          # Uncomment only if pulling from a gated/private mirror:
+          # - name: HF_TOKEN
+          #   valueFrom:
+          #     secretKeyRef:
+          #       name: hf-token
+          #       key: token
+          - name: VLLM_LOGGING_LEVEL
+            value: "INFO"
+          # Make the init-container-installed PyAV importable (see PyAV shim).
+          - name: PYTHONPATH
+            value: "/pylibs"
+          # Extra vLLM args that need shell-safe quoting (see args note above).
+          # The entrypoint expands this INSIDE `eval "vllm serve ... $VLLM_ADDITIONAL_ARGS ..."`,
+          # so the single-quotes protect the JSON through the eval.
+          # --chat-template-content-format string is REQUIRED here: this model's
+          # chat_template.jinja only renders text content parts and has NO audio
+          # branch, so in 'openai'/'auto' mode the audio part is dropped and no
+          # <|audio|> placeholder (audio_token_index=100352) enters the prompt,
+          # causing "Failed to apply prompt replacement for mm_items['audio'][0]".
+          # In 'string' mode vLLM flattens the content and inserts the <|audio|>
+          # placeholder itself before applying the template.
+          - name: VLLM_ADDITIONAL_ARGS
+            value: "--limit-mm-per-prompt '{\"audio\":1}' --chat-template-content-format string"
+        resources:
+          # One L4 or L40S is ample for the 2B BF16 model.
+          limits:
+            nvidia.com/gpu: "1"
+            cpu: "8"
+            memory: 24Gi
+          requests:
+            nvidia.com/gpu: "1"
+            cpu: "4"
+            memory: 16Gi
+        volumeMounts:
+          - name: pylibs
+            mountPath: /pylibs
+    volumes:
+      - name: pylibs
+        emptyDir: {}

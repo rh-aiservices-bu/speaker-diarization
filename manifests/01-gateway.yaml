@@ -1,0 +1,47 @@
+# =============================================================================
+# Gateway API infrastructure for the LLMInferenceService router.
+#
+# WHY: `spec.router.gateway: {}` in the LLMInferenceService tells KServe to
+# attach its HTTPRoute to a Gateway API Gateway. If no usable GatewayClass +
+# Gateway exists, the LLMInferenceService gets stuck at:
+#     READY=False  REASON=GatewayPreconditionNotMet
+# These two resources satisfy that precondition on OpenShift.
+#
+# SCOPE NOTES:
+#   - GatewayClass is CLUSTER-SCOPED and may already exist on the cluster
+#     (applying is idempotent). Requires cluster-admin.
+#   - The Gateway lives in the openshift-ingress namespace (already present).
+#   - Apply this BEFORE 02-llminferenceservice.yaml.
+#
+# If the LLMInferenceService still doesn't attach after this, reference the
+# Gateway explicitly instead of relying on default discovery — in
+# 02-llminferenceservice.yaml set:
+#     spec:
+#       router:
+#         gateway:
+#           refs:
+#             - name: openshift-ai-inference
+#               namespace: openshift-ingress
+#         route: {}
+# =============================================================================
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: openshift-default
+spec:
+  controllerName: openshift.io/gateway-controller/v1
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: openshift-ai-inference
+  namespace: openshift-ingress
+spec:
+  gatewayClassName: openshift-default
+  listeners:
+    - name: http
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: All
